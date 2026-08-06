@@ -6,8 +6,9 @@
  */
 import express from 'express';
 import rateLimit from 'express-rate-limit';
-import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
+import { createMcpHandler, isInitializeRequest } from '@modelcontextprotocol/server';
+import { SSEServerTransport } from '@modelcontextprotocol/server-legacy/sse';
+import { NodeStreamableHTTPServerTransport, toNodeHandler } from '@modelcontextprotocol/node';
 import { N8NDocumentationMCPServer } from './mcp/server';
 import { ConsoleManager } from './utils/console-manager';
 import { logger } from './utils/logger';
@@ -19,7 +20,6 @@ import { getStartupBaseUrl, formatEndpointUrls, detectBaseUrl } from './utils/ur
 import { PROJECT_VERSION } from './utils/version';
 import { v4 as uuidv4 } from 'uuid';
 import { createHash } from 'crypto';
-import { isInitializeRequest } from '@modelcontextprotocol/sdk/types.js';
 import {
   negotiateProtocolVersion,
   logProtocolNegotiation,
@@ -46,6 +46,51 @@ interface MultiTenantHeaders {
 // Session management constants
 const MAX_SESSIONS = Math.max(1, parseInt(process.env.N8N_MCP_MAX_SESSIONS || '100', 10));
 const SESSION_CLEANUP_INTERVAL = 5 * 60 * 1000; // 5 minutes
+
+export type HttpTransportMode = 'stateful' | 'stateless';
+
+export function getHttpTransportMode(value = process.env.MCP_HTTP_TRANSPORT_MODE): HttpTransportMode {
+  const normalized = value?.trim().toLowerCase() || 'stateful';
+  if (normalized !== 'stateful' && normalized !== 'stateless') {
+    throw new Error(
+      `Invalid MCP_HTTP_TRANSPORT_MODE "${value}". Expected "stateful" or "stateless".`
+    );
+  }
+  return normalized;
+}
+
+/**
+ * Build the SDK v2 per-request HTTP entry used by stateless deployments.
+ * The returned handler negotiates both initialize-era MCP and MCP 2026-07-28
+ * while constructing an isolated server with the caller's tenant context for
+ * every request.
+ */
+export function createDualEraStatelessMcpHandler(
+  instanceContext?: InstanceContext,
+  additionalTools: AdditionalTool[] = []
+) {
+  const requestServers = new Set<N8NDocumentationMCPServer>();
+  const handler = createMcpHandler(() => {
+    const server = new N8NDocumentationMCPServer(instanceContext, undefined, {
+      additionalTools,
+    });
+    requestServers.add(server);
+    return server.getProtocolServer();
+  }, {
+    legacy: 'stateless',
+    onerror: (error) => logger.error('Stateless MCP handler error', { error }),
+  });
+
+  return {
+    handler,
+    close: async (): Promise<void> => {
+      await handler.close();
+      await Promise.allSettled(
+        [...requestServers].map(async (server) => server.close())
+      );
+    },
+  };
+}
 
 interface SessionMetrics {
   totalSessions: number;
@@ -103,7 +148,7 @@ export class SingleSessionHTTPServer {
   // or `constructor` would both pass truthiness checks and write to
   // Object.prototype when we assign properties to the looked-up value.
   // Addresses CodeQL js/prototype-polluting-assignment at lines 309 and 399.
-  private transports: { [sessionId: string]: StreamableHTTPServerTransport | SSEServerTransport } = Object.create(null);
+  private transports: { [sessionId: string]: NodeStreamableHTTPServerTransport | SSEServerTransport } = Object.create(null);
   private servers: { [sessionId: string]: N8NDocumentationMCPServer } = Object.create(null);
   private sessionMetadata: { [sessionId: string]: { lastAccess: Date; createdAt: Date } } = Object.create(null);
   private sessionContexts: { [sessionId: string]: InstanceContext | undefined } = Object.create(null);
@@ -118,15 +163,19 @@ export class SingleSessionHTTPServer {
   private authToken: string | null = null;
   private cleanupTimer: NodeJS.Timeout | null = null;
   private additionalTools?: AdditionalTool[];
+  private readonly transportMode: HttpTransportMode;
 
   constructor(options?: SingleSessionHTTPServerOptions) {
     this.additionalTools = options?.additionalTools;
+    this.transportMode = getHttpTransportMode();
     // Validate environment on construction
     this.validateEnvironment();
     // No longer pre-create session - will be created per initialize request following SDK pattern
     
-    // Start periodic session cleanup
-    this.startSessionCleanup();
+    // Stateless requests never populate the session maps.
+    if (this.transportMode === 'stateful') {
+      this.startSessionCleanup();
+    }
   }
   
   /**
@@ -557,6 +606,11 @@ export class SingleSessionHTTPServer {
           }
         }
 
+        if (this.transportMode === 'stateless') {
+          await this.handleStatelessRequest(req, res, instanceContext, startTime);
+          return;
+        }
+
         const sessionId = req.headers['mcp-session-id'] as string | undefined;
         const isInitialize = req.body ? isInitializeRequest(req.body) : false;
 
@@ -571,7 +625,7 @@ export class SingleSessionHTTPServer {
           isInitializeRequest: isInitialize
         });
         
-        let transport: StreamableHTTPServerTransport;
+        let transport: NodeStreamableHTTPServerTransport;
         
         if (isInitialize) {
           // Check session limits before creating new session
@@ -662,7 +716,7 @@ export class SingleSessionHTTPServer {
             additionalTools: this.additionalTools,
           });
 
-          transport = new StreamableHTTPServerTransport({
+          transport = new NodeStreamableHTTPServerTransport({
             sessionIdGenerator: () => sessionIdToUse,
             onsessioninitialized: (initializedSessionId: string) => {
               // Store both transport and server by session ID when session is initialized
@@ -737,7 +791,7 @@ export class SingleSessionHTTPServer {
             return;
           }
 
-          transport = this.transports[sessionId] as StreamableHTTPServerTransport;
+          transport = this.transports[sessionId] as NodeStreamableHTTPServerTransport;
 
           // TOCTOU guard: session may have been removed between the check above and here
           if (!transport) {
@@ -853,6 +907,42 @@ export class SingleSessionHTTPServer {
       }
     });
   }
+
+  /**
+   * Handle one Streamable HTTP request without retaining transport or tenant
+   * state. Authentication and instance-context validation happen in the
+   * shared Express route before this method is called.
+   */
+  private async handleStatelessRequest(
+    req: express.Request,
+    res: express.Response,
+    instanceContext: InstanceContext | undefined,
+    startTime: number
+  ): Promise<void> {
+    const dualEraHandler = createDualEraStatelessMcpHandler(
+      instanceContext,
+      this.additionalTools
+    );
+    const nodeHandler = toNodeHandler(dualEraHandler.handler, {
+      onerror: (error) => logger.error('Stateless MCP Node adapter error', { error }),
+    });
+
+    try {
+      logger.info('handleRequest: Creating dual-era request-scoped MCP handler', {
+        requestId: req.get('x-request-id') || 'unknown',
+        method: req.body?.method,
+        instanceId: instanceContext?.instanceId,
+        ignoredSessionId: Boolean(req.headers['mcp-session-id']),
+      });
+      await nodeHandler(req, res, req.body);
+      logger.info('Stateless MCP request completed', {
+        duration: Date.now() - startTime,
+        method: req.body?.method,
+      });
+    } finally {
+      await dualEraHandler.close();
+    }
+  }
   
 
   /**
@@ -945,8 +1035,14 @@ export class SingleSessionHTTPServer {
       const allowedOrigin = process.env.CORS_ORIGIN || '*';
       res.setHeader('Access-Control-Allow-Origin', allowedOrigin);
       res.setHeader('Access-Control-Allow-Methods', 'POST, GET, DELETE, OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Accept, Mcp-Session-Id');
-      res.setHeader('Access-Control-Expose-Headers', 'Mcp-Session-Id');
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Content-Type, Authorization, Accept, Mcp-Session-Id, MCP-Protocol-Version, Mcp-Method, Mcp-Name'
+      );
+      res.setHeader(
+        'Access-Control-Expose-Headers',
+        'Mcp-Session-Id, MCP-Protocol-Version, Mcp-Method, Mcp-Name'
+      );
       res.setHeader('Access-Control-Max-Age', '86400');
       
       if (req.method === 'OPTIONS') {
@@ -1055,10 +1151,19 @@ export class SingleSessionHTTPServer {
     app.get('/mcp', authLimiter, async (req, res) => {
       if (!this.authenticateRequest(req, res)) return;
 
+      if (this.transportMode === 'stateless') {
+        res.status(405).json({
+          jsonrpc: '2.0',
+          error: { code: -32000, message: 'Method not allowed in stateless mode' },
+          id: null
+        });
+        return;
+      }
+
       // Handle StreamableHTTP transport requests with new pattern
       const sessionId = req.headers['mcp-session-id'] as string | undefined;
       const existingTransport = sessionId ? this.transports[sessionId] : undefined;
-      if (existingTransport && existingTransport instanceof StreamableHTTPServerTransport) {
+      if (existingTransport && existingTransport instanceof NodeStreamableHTTPServerTransport) {
         // Let the StreamableHTTPServerTransport handle the GET request
         try {
           await existingTransport.handleRequest(req, res, undefined);
@@ -1228,6 +1333,15 @@ export class SingleSessionHTTPServer {
     // unauthenticated client can terminate arbitrary MCP sessions (GHSA-75hx-xj24-mqrw).
     app.delete('/mcp', authLimiter, async (req: express.Request, res: express.Response): Promise<void> => {
       if (!this.authenticateRequest(req, res)) return;
+
+      if (this.transportMode === 'stateless') {
+        res.status(405).json({
+          jsonrpc: '2.0',
+          error: { code: -32000, message: 'Method not allowed in stateless mode' },
+          id: null
+        });
+        return;
+      }
 
       const mcpSessionId = req.headers['mcp-session-id'] as string;
       
@@ -1454,6 +1568,7 @@ export class SingleSessionHTTPServer {
       logger.info(`n8n MCP Single-Session HTTP Server started`, { 
         port, 
         host, 
+        transportMode: this.transportMode,
         environment: process.env.NODE_ENV || 'development',
         maxSessions: MAX_SESSIONS,
         sessionTimeout: this.sessionTimeout / 1000 / 60,
@@ -1467,7 +1582,10 @@ export class SingleSessionHTTPServer {
       
       console.log(`n8n MCP Single-Session HTTP Server running on ${host}:${port}`);
       console.log(`Environment: ${process.env.NODE_ENV || 'development'}`);
-      console.log(`Session Limits: ${MAX_SESSIONS} max sessions, ${this.sessionTimeout / 1000 / 60}min timeout`);
+      console.log(`Transport lifecycle: ${this.transportMode}`);
+      if (this.transportMode === 'stateful') {
+        console.log(`Session Limits: ${MAX_SESSIONS} max sessions, ${this.sessionTimeout / 1000 / 60}min timeout`);
+      }
       console.log(`Health check: ${endpoints.health}`);
       console.log(`MCP endpoint: ${endpoints.mcp}`);
       console.log(`SSE endpoint: ${baseUrl}/sse (legacy clients)`);
